@@ -119,9 +119,9 @@ def get_standardized_name(name, grade_book):
 
 
 def add_empty_cols(dataframe, cols):
-    # Adds empty columns with designated headers to the dataframe
+    # The lookup results include both text and numeric scores.
     for col in cols:
-        dataframe[col]=''
+        dataframe[col] = pd.Series('', index=dataframe.index, dtype=object)
     return dataframe
 
 
@@ -324,6 +324,31 @@ def prep_map(survey_results, survey_map):
 # PROCESS EVALUATION SURVEYS
 ##########
 
+def student_lookup_order(survey_results, survey_map, review_rows=None):
+    """Group name lookups by section and team, keeping the original row labels."""
+    team = find_columns(survey_map, 'self', 'team', map_col='survey_column')
+    if not team:
+        return survey_results.index if review_rows is None else review_rows.index
+
+    # Use the same identifiers as find_student. Team numbers can repeat in
+    # different sections. Normalize text only in the temporary sort keys.
+    section = find_columns(survey_map, 'self', 'section', map_col='survey_column')
+    columns = section[:1] + team[:1]
+    keys = survey_results[columns].copy()
+    for col in columns:
+        if not pd.api.types.is_numeric_dtype(keys[col]):
+            labels = keys[col].astype('string').str.strip().str.casefold()
+            keys[col] = labels.replace(['', 'na', 'n/a', 'nan'], pd.NA)
+    order = keys.sort_values(columns, kind='stable').index
+    if review_rows is None:
+        return order
+
+    # Each survey response can supply several peer slots. Visit all of them
+    # together before moving to the next response.
+    rank = pd.Series(range(len(order)), index=order)
+    return review_rows.map(rank).sort_values(kind='stable').index
+
+
 def process_self_evals(grade_book, survey_results, survey_map, map_points):
     '''
     Find self-evaluations in the survey results and parse them
@@ -349,7 +374,7 @@ def process_self_evals(grade_book, survey_results, survey_map, map_points):
     # Make list of self-evaluation questions (include general info)
     cols_self = (find_columns(survey_map, 'self', map_col='survey_column')
                  + find_columns(survey_map, 'general', map_col='survey_column'))
-    evals_self = survey_results.loc[:,cols_self].copy()
+    evals_self = survey_results.loc[:,cols_self].astype(object)
     evals_self.columns = (find_columns(survey_map, 'self', prefix='SE')
                           + find_columns(survey_map, 'general'))
 
@@ -365,18 +390,15 @@ def process_self_evals(grade_book, survey_results, survey_map, map_points):
     # and fill in self-evaluation data
     # Find the survey column that contains the reporting student's email address
     [col_email] = find_columns(survey_map,'self','email', prefix = 'SE')
-    list_emails = evals_self[col_email]
-    for email in list_emails:
+    matches_by_row = {}
+    for review_row in student_lookup_order(survey_results, survey_map):
+        email = evals_self.at[review_row, col_email]
         # Split out the student ID and match in the gradebook
         student_id = split_email(email)
         if student_id in list(grade_book[GB_SID]):
-            grade_book.loc[
-                grade_book[GB_SID]==student_id,
-                evals_self.columns] = (
-                    evals_self.loc[evals_self[col_email]==email].values)
+            matches_by_row[review_row] = (GB_SID, student_id)
         else:
-            [student_name] = evals_self.loc[evals_self[col_email]==email,'SE: Name']
-            student_name = fix_name(student_name)
+            student_name = fix_name(evals_self.at[review_row, 'SE: Name'])
             
             # check for the name (ignoring case)
             matches = grade_book[
@@ -385,15 +407,18 @@ def process_self_evals(grade_book, survey_results, survey_map, map_points):
                 student_name = matches.iloc[0] # Use the correctly-cased name from Canvas
             else:
                 # Proceed to manual find if no match found
-                eval_row = survey_results.loc[survey_results[find_columns(
-                    survey_map, 'self', 'email',
-                    map_col='survey_column')[0]]==email].copy()
+                eval_row = survey_results.loc[review_row]
                 student_name = find_student(grade_book, survey_map, eval_row, 'self')
             if student_name not in NA_LIST:
-                grade_book.loc[
-                    grade_book['Name']==student_name,
-                evals_self.columns] = (
-                    evals_self.loc[evals_self[col_email]==email].values)
+                matches_by_row[review_row] = ('Name', student_name)
+
+    # Preserve submission order when several rows match the same student.
+    for review_row in evals_self.index:
+        if review_row in matches_by_row:
+            column, value = matches_by_row[review_row]
+            grade_book.loc[grade_book[column] == value, evals_self.columns] = (
+                evals_self.loc[review_row].values)
+
     # Check gradebook for missing values and enter nan
     check_cols = rating_cols + find_columns(survey_map, 'self', 'score', prefix='SE')
     grade_book.loc[:,check_cols]=grade_book[check_cols].replace('', np.nan)
@@ -462,7 +487,9 @@ def process_peer_evals(grade_book, survey_results, survey_map, map_points):
     # For the peer evalulations, try to identify student based on the entered
     #   first and last name
     [col_peername] = find_columns(survey_map, first_peer(survey_map), 'name')
-    for peer_eval in evals_peer.index:
+    matches_by_row = {}
+    for peer_eval in student_lookup_order(survey_results, survey_map,
+                                          evals_peer['review_row']):
         # Try to find the name in the gradebook
         name = evals_peer.loc[peer_eval, col_peername]
         if name in NA_LIST:
@@ -481,7 +508,11 @@ def process_peer_evals(grade_book, survey_results, survey_map, map_points):
             name = find_student(grade_book, survey_map, eval_row, name)
         if name == 'NA':
             continue
-        # Add the evaluation to the compiled set
+        matches_by_row[peer_eval] = name
+
+    # Compile in the original evaluation order to preserve comment order.
+    for peer_eval in sorted(matches_by_row):
+        name = matches_by_row[peer_eval]
         evals_peer_compiled[name] = pd.concat(
             [evals_peer_compiled[name], evals_peer.loc[[peer_eval]]],
             ignore_index = True)
@@ -744,6 +775,3 @@ if __name__ == '__main__':
         'Done processing. What would you like to name the processed file?  > ')
     gradebook.to_excel(dirPath + '/' + filename + '.xlsx')
     print('Saved! All done :)')
-
-    # Future work:
-    # Sort students by team first
